@@ -1,7 +1,6 @@
 <template>
   <!-- Line layer: drawn behind the text so cross-line routes never cover words -->
   <svg
-    ref="lineSvgRef"
     v-if="annotationStore.allRelations.length > 0"
     class="relation-overlay relation-line-layer"
     :style="{ width: svgSize.width + 'px', height: svgSize.height + 'px' }"
@@ -32,7 +31,6 @@
 
   <!-- Label layer: above the text, in the space reserved under each line -->
   <svg
-    ref="labelSvgRef"
     v-if="annotationStore.allRelations.length > 0"
     class="relation-overlay relation-label-layer"
     :style="{ width: svgSize.width + 'px', height: svgSize.height + 'px' }"
@@ -138,8 +136,6 @@ function openRelationConceptMapping() {
   annotationStore.openConceptMapping('relation', offsetKey, relationIndex, { x, y })
 }
 
-const lineSvgRef = ref(null)
-const labelSvgRef = ref(null)
 const svgSize = ref({ width: 0, height: 0 })
 const curves = ref([])
 
@@ -157,8 +153,11 @@ const TRACK_PAD_X = 4        // horizontal clearance between routes sharing a tr
 const LABEL_HEIGHT = 16
 const LABEL_HEIGHT_CONCEPT = 28
 
-// Blocks padded to reserve route space; reset at the start of every layout
-const paddedBlocks = new Set()
+// Blocks padded to reserve route space, mapped to the padding (px) we gave them.
+// Layout never clears these before measuring: briefly shrinking the content
+// makes the browser clamp scrollTop near the bottom of a note, and the view
+// jumps (issue #5). Natural sizes are recovered by subtracting the padding.
+const paddedBlocks = new Map()
 
 function entityKey(entity) {
   if (!entity) return ''
@@ -174,15 +173,36 @@ function clearRelationHover() {
 }
 
 function clearReservedSpace() {
-  for (const block of paddedBlocks) block.style.paddingBottom = ''
+  for (const block of paddedBlocks.keys()) block.style.paddingBottom = ''
   paddedBlocks.clear()
+}
+
+function contentElement() {
+  return props.scrollContainer?.querySelector('.annotation-container') ?? null
+}
+
+// Hold the content at its current height while Vue patches the text, so a
+// re-created block doesn't drop its reserved space (and the scroll position
+// with it) for a frame. Released by the next layout.
+function lockContentHeight() {
+  const content = contentElement()
+  if (content && paddedBlocks.size > 0) {
+    content.style.minHeight = `${content.offsetHeight}px`
+  }
+}
+
+function unlockContentHeight() {
+  const content = contentElement()
+  if (content) content.style.minHeight = ''
 }
 
 function layoutRoutes() {
   const container = props.scrollContainer
-  clearReservedSpace()
   const relations = annotationStore.allRelations
-  if (!container || relations.length === 0) return []
+  if (!container || relations.length === 0) {
+    clearReservedSpace()
+    return []
+  }
 
   // Converts viewport rects into the scroll container's content coordinates
   const originOf = () => {
@@ -199,19 +219,21 @@ function layoutRoutes() {
   }
 
   // Pass 1: group blocks into visual lines. Blocks are top-aligned inline-flex
-  // boxes, so every block on a line shares its top edge.
+  // boxes, so every block on a line shares its top edge. Bottoms are measured
+  // without the padding we added last time.
   const lines = []
   const lineOfBlock = new Map()
   for (const block of container.querySelectorAll('.annotated-block, .candidate-block')) {
     const rect = block.getBoundingClientRect()
     const top = rect.top - origin.y
+    const bottom = rect.bottom - origin.y - (paddedBlocks.get(block) ?? 0)
     let line = lines[lines.length - 1]
     if (!line || Math.abs(line.top - top) > 1) {
       line = { top, bottom: -Infinity, tallest: null, routes: [], tracks: [], reserve: 0 }
       lines.push(line)
     }
-    if (rect.bottom - origin.y > line.bottom) {
-      line.bottom = rect.bottom - origin.y
+    if (bottom > line.bottom) {
+      line.bottom = bottom
       line.tallest = block
     }
     lineOfBlock.set(block, line)
@@ -276,10 +298,23 @@ function layoutRoutes() {
     line.reserve = BAND_TOP_GAP + BAND_BOTTOM_GAP
       + line.tracks.reduce((sum, track) => sum + track.height, 0)
       + TRACK_GAP * (line.tracks.length - 1)
-    // Padding the tallest block grows the whole line box by exactly this much
-    line.tallest.style.paddingBottom = `${line.reserve}px`
-    paddedBlocks.add(line.tallest)
   }
+
+  // Padding the tallest block grows the whole line box by exactly its reserve.
+  // Apply the new paddings in one go so the content only ever changes by the
+  // net difference.
+  const nextPadded = new Map()
+  for (const line of lines) {
+    if (line.routes.length > 0) nextPadded.set(line.tallest, line.reserve)
+  }
+  for (const block of paddedBlocks.keys()) {
+    if (!nextPadded.has(block)) block.style.paddingBottom = ''
+  }
+  for (const [block, reserve] of nextPadded) {
+    if (paddedBlocks.get(block) !== reserve) block.style.paddingBottom = `${reserve}px`
+  }
+  paddedBlocks.clear()
+  for (const [block, reserve] of nextPadded) paddedBlocks.set(block, reserve)
 
   // Pass 3: re-measure now that the reserved space has pushed lines down
   // (horizontal positions are unchanged, only vertical ones move).
@@ -346,24 +381,16 @@ function layoutRoutes() {
 function measureAndUpdate() {
   if (!props.scrollContainer) return
 
-  // Temporarily shrink the SVGs to 0 so they don't inflate scrollWidth/scrollHeight
-  const svgs = [lineSvgRef.value, labelSvgRef.value].filter(Boolean)
-  for (const svg of svgs) {
-    svg.style.width = '0px'
-    svg.style.height = '0px'
-  }
-
   curves.value = layoutRoutes()
+  unlockContentHeight()
 
+  // Size the SVGs from the text content itself rather than the container's
+  // scroll size, which the SVGs inflate (shrinking them to measure would
+  // clamp scrollTop the same way clearing the padding did).
+  const content = contentElement()
   svgSize.value = {
-    width: props.scrollContainer.scrollWidth,
-    height: props.scrollContainer.scrollHeight,
-  }
-
-  // Restore SVG size (Vue will also set it via :style binding on next tick)
-  for (const svg of svgs) {
-    svg.style.width = svgSize.value.width + 'px'
-    svg.style.height = svgSize.value.height + 'px'
+    width: props.scrollContainer.clientWidth,
+    height: content ? content.offsetTop + content.offsetHeight : props.scrollContainer.scrollHeight,
   }
 }
 
@@ -407,8 +434,11 @@ let resizeObserver = null
 // content size), or label sizes change through the display toggles.
 watch(
   () => [annotationStore.allRelations, annotationStore.allEntities],
-  scheduleLayout,
-  { deep: true },
+  () => {
+    lockContentHeight()
+    scheduleLayout()
+  },
+  { deep: true, flush: 'pre' },
 )
 
 watch(
@@ -446,6 +476,7 @@ onUnmounted(() => {
   resizeObserver?.disconnect()
   cancelAnimationFrame(layoutFrame)
   clearReservedSpace()
+  unlockContentHeight()
 })
 </script>
 
